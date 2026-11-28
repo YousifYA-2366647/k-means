@@ -6,7 +6,6 @@
 #include "CSVWriter.hpp"
 #include "rng.h"
 #include "timer.h"
-#include <omp.h>
 
 void usage()
 {
@@ -18,7 +17,7 @@ Usage:
 Arguments:
 
  --input:
-
+ 
    Specifies input CSV file, number of rows represents number of points, the
    number of columns is the dimension of each point.
 
@@ -183,53 +182,19 @@ int getClosestCluster(const double *point, const std::vector<double> &centroids,
 	}
 	return best;
 }
-//k < 10
-void updateCentroidsPerCluster(const std::vector<double> &allData, const std::vector<int> &clusters, size_t numRows, size_t dim, int numClusters, std::vector<double> &centroids, std::vector<double> &sums, size_t sumStride) {
-	
-	#pragma omp parallel for schedule(static)
-    for (int c = 0; c < numClusters; c++)
-    {
-        double* s = &sums[c * sumStride];
-        for (size_t d = 0; d < dim; d++)
-            s[d] = 0.0;
 
-        size_t count = 0;
-
-        for (size_t p = 0; p < numRows; p++)
-        {
-            if (clusters[p] == c)
-            {
-                count++;
-                const double* point = &allData[p * dim];
-                for (size_t d = 0; d < dim; d++)
-                    s[d] += point[d];
-            }
-        }
-        if (count > 0)
-            for (size_t d = 0; d < dim; d++)
-                centroids[c * dim + d] = s[d] / count;
-    }
-}
-//k >=10
-void updateCentroidsReduction(const std::vector<double> &allData, const std::vector<int> &clusters,
-                              size_t numRows, size_t dim, int numClusters,
-                              std::vector<double> &centroids)
-{
+void updateCentroids(const std::vector<double> &allData, const std::vector<int> &clusters, size_t numRows, size_t dim, int numClusters, std::vector<double> &centroids) {
 	std::vector<double> sums(numClusters * dim, 0.0);
 	std::vector<size_t> counts(numClusters, 0);
-
-	double* sumPointer = sums.data();
-	size_t* countPointer = counts.data();
-
-	#pragma omp parallel for schedule(static) reduction(+:sumPointer[:numClusters*dim], countPointer[:numClusters])
+ 
 	for (size_t p = 0; p < numRows; p++)
 	{
 		int c = clusters[p];
-		countPointer[c]++;
+		counts[c]++;
 		for (size_t d = 0; d < dim; d++)
-			sumPointer[c * dim + d] += allData[p * dim + d];
+			sums[c * dim + d] += allData[p * dim + d];
 	}
-
+ 
 	for (int c = 0; c < numClusters; c++)
 	{
 		if (counts[c] == 0)
@@ -268,7 +233,7 @@ int kmeans(Rng &rng, const std::string &inputFile, const std::string &outputFile
 	Timer timer;
 
 	double bestDistSquaredSum = std::numeric_limits<double>::max(); // can only get better
-	std::vector<int> bestClusters(numRows);
+	std::vector<int> bestClusters(numClusters);
 	std::vector<size_t> stepsPerRepetition(repetitions); // to save the number of steps each rep needed
 
     // Do the k-means routine a number of times, each time starting from
@@ -278,92 +243,52 @@ int kmeans(Rng &rng, const std::string &inputFile, const std::string &outputFile
 	std::vector<double> centroids(numClusters * numCols);
 	std::vector<int> clusters(numRows);
 
-	size_t sumStride = numCols;
-	std::vector<double> sums(numClusters * sumStride);
-	const bool useReduction = (numClusters > 9);
-
-	omp_set_num_threads(numThreads);
-	std::vector<double> dists(numRows);
-
 	for (int r = 0 ; r < repetitions ; r++)
 	{
 		size_t numSteps = 0;
-
-		// Thread unsage action ==> can't parallelize this loop
+        
 		rng.pickRandomIndices(numRows, picked);
-
+ 
 		for (int c = 0; c < numClusters; c++)
 			for (size_t d = 0; d < numCols; d++)
 				centroids[c * numCols + d] = allData[picked[c] * numCols + d];
 		clusters.assign(numRows, -1);
-
+		
 		if (centroidDebugFile.is_open())
 			centroidDebugFile.write(centroids, numCols);
 
 		double distSquaredSum = 0;
 
-		int changed = 1;
+		bool changed = true;
 		while (changed) {
-			changed = 0;
-
-			if (useReduction)
+			changed = false;
+			distSquaredSum = 0;
+ 
+			for (size_t p = 0; p < numRows; p++)
 			{
-				distSquaredSum = 0;
-
-				#pragma omp parallel for schedule(static) reduction(+:distSquaredSum) reduction(||:changed)
-				for (size_t p = 0; p < numRows; p++){
-					double dist;
-					int newCluster = getClosestCluster(&allData[p * numCols], centroids, numClusters, numCols, dist);
-					distSquaredSum += dist;
-
-					if (newCluster != clusters[p])
-					{
-						clusters[p] = newCluster;
-						changed = 1;
-					}
-				}
-			}
-			else
-			{
-				#pragma omp parallel for schedule(static) reduction(||:changed)
-				for (size_t p = 0; p < numRows; p++)
+				double dist;
+				int newCluster = getClosestCluster(&allData[p * numCols], centroids, numClusters, numCols, dist);
+				distSquaredSum += dist;
+ 
+				if (newCluster != clusters[p])
 				{
-					double dist;
-					int newCluster = getClosestCluster(&allData[p * numCols], centroids, numClusters, numCols, dist);
-					dists[p] = dist;  
-
-					if (newCluster != clusters[p])
-					{
-						clusters[p] = newCluster;
-						changed = 1;
-					}
+					clusters[p] = newCluster;
+					changed = true;
 				}
 			}
-
-			
 			numSteps++;
 
 			if (clustersDebugFile.is_open())
 					clustersDebugFile.write(clusters);
-
+ 
 			if (changed) {
-				if (useReduction)
-					updateCentroidsReduction(allData, clusters, numRows, numCols, numClusters, centroids);
-				else
-					updateCentroidsPerCluster(allData, clusters, numRows, numCols, numClusters, centroids, sums, sumStride);
+				updateCentroids(allData, clusters, numRows, numCols, numClusters, centroids);
 
 				if (centroidDebugFile.is_open())
 					centroidDebugFile.write(centroids, numCols);
 			}
 		}
-		if (!useReduction) {
-
-			//sommatie erbuiten zodat threads geen blokken verdeelt krijgen(associativiteit error output, seriele versie directe sommatie in de parallel for loop)
-			distSquaredSum = 0;
-			for (size_t p = 0; p < numRows; p++)
-					distSquaredSum += dists[p];
-		}
-
+ 
 		if (distSquaredSum < bestDistSquaredSum) {
 			bestDistSquaredSum = distSquaredSum;
 			bestClusters = clusters;
@@ -381,7 +306,7 @@ int kmeans(Rng &rng, const std::string &inputFile, const std::string &outputFile
 
 	// Some example output, of course you can log your timing data anyway you like.
 	std::cerr << "# Type,blocks,threads,file,seed,clusters,repetitions,bestdistsquared,timeinseconds" << std::endl;
-	std::cout << "openmp," << numBlocks << "," << numThreads << "," << inputFile << "," 
+	std::cout << "sequential," << numBlocks << "," << numThreads << "," << inputFile << "," 
 			  << rng.getUsedSeed() << "," << numClusters << ","
 		      << repetitions << "," << bestDistSquaredSum << "," << timer.durationNanoSeconds()/1e9
 			  << std::endl;
