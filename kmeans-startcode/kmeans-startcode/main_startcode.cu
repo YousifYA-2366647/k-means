@@ -1,11 +1,30 @@
 #include <iostream>
 #include <fstream>
 #include <string>
+#include <vector>
+#include <limits>
 #include <cstdlib>
+#include <cuda_runtime.h>
 #include "CSVReader.hpp"
 #include "CSVWriter.hpp"
 #include "rng.h"
 #include "timer.h"
+
+// Simple helper so that every CUDA call is checked
+#ifdef NDEBUG
+#define CUDA_CHECK(call) (call)
+#else
+#define CUDA_CHECK(call)                                                      \
+	do {                                                                      \
+		cudaError_t err_ = (call);                                            \
+		if (err_ != cudaSuccess)                                              \
+		{                                                                     \
+			std::cerr << "CUDA error: " << cudaGetErrorString(err_)           \
+			          << " at " << __FILE__ << ":" << __LINE__ << std::endl;  \
+			exit(-1);                                                         \
+		}                                                                     \
+	} while (0)
+#endif
 
 void usage()
 {
@@ -131,7 +150,7 @@ FileCSVWriter openDebugFile(const std::string &n)
 	return f;
 }
 
-double squaredDistance(const double *a, const double *b, size_t dim) {
+__device__ double squaredDistanceDevice(const double *a, const double *b, size_t dim) {
 	double sum = 0;
 	for (size_t d = 0; d < dim; d++)
 	{
@@ -141,66 +160,117 @@ double squaredDistance(const double *a, const double *b, size_t dim) {
 	return sum;
 }
 
-__global__ void squaredDistanceKernel(const double* a, const double *b, double *c, size_t dim) {
-    int id = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void initCentroidsKernel(const double *data, const size_t *picked, double *centroids,
+                                    int repetitions, int numClusters, size_t dim)
+{
+	size_t total = (size_t)repetitions * numClusters * dim;
+	int id = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
 
-    if (id < dim)
-        c[id] = (a[id] - b[id]) * (a[id] - b[id]);
+	for (size_t i = id; i < total; i += (size_t)gridDim.x * blockDim.x)
+	{
+		size_t repClusterIndex = i / dim;
+		size_t d = i % dim;
+		centroids[i] = data[picked[repClusterIndex] * dim + d];
+	}
 }
 
-int getClosestCluster(const double *point, const std::vector<double> &centroids, int numClusters, size_t dim, double &bestDist) {
-	int best = 0;
-    double* pointsPointer;
-    double* centroidsPointer;
-    double* bestDistPointer;
-    std::vector<double> result = std::vector<double>(dim);
+__global__ void getClosestClusterKernel(const double *data, const double *centroids, int *clusters, double *pointDist,
+                                     const int *active, int *changed,
+                                     int repetitions, size_t numRows, int numClusters, size_t dim)
+{
+	size_t total = (size_t)repetitions * numRows;
+	int id = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
 
-    cudaMalloc(&pointsPointer, dim * sizeof(double));
-    cudaMalloc(&centroidsPointer, centroids.size() * sizeof(double));
-    cudaMalloc(&bestDistPointer, dim * sizeof(double));
-
-    cudaMemcpy(pointsPointer, &point, sizeof(double), cudaMemcpyHostToDevice);
-    cudaMemcpy(centroidsPointer, centroids.data(), centroids.size() * sizeof(double), cudaMemcpyHostToDevice);
-
-	//bestDist = squaredDistance(point, &centroids[0], dim);
-
-    squaredDistanceKernel<<<1, 256>>>(pointsPointer, centroidsPointer, bestDistPointer, dim);
-
-    cudaMemcpy(result.data(), bestDistPointer, dim * sizeof(double), cudaMemcpyDeviceToHost);
-
-    for (int i = 0; i < dim; i++)
-        bestDist += result[i];
-
-	for (int c = 1; c < numClusters; c++)
+	for (size_t i = id; i < total; i += (size_t)gridDim.x * blockDim.x)
 	{
-		double dist = squaredDistance(point, &centroids[c * dim], dim);
-		if (dist < bestDist)
+		size_t repIndex = i / numRows;
+		size_t pointIndex = i % numRows;
+
+		if (!active[repIndex])
+			continue; // this repetition already converged, no need to still check it
+
+		const double *point = &data[pointIndex * dim];
+		const double *cents = &centroids[repIndex * numClusters * dim];
+
+		int best = 0;
+		double bestDist = squaredDistanceDevice(point, &cents[0], dim);
+		for (int c = 1; c < numClusters; c++)
 		{
-			bestDist = dist;
-			best = c;
+			double dist = squaredDistanceDevice(point, &cents[c * dim], dim);
+			if (dist < bestDist)
+			{
+				bestDist = dist;
+				best = c;
+			}
+		}
+
+		pointDist[i] = bestDist;
+		if (clusters[i] != best)
+		{
+			clusters[i] = best;
+			changed[repIndex] = 1;
 		}
 	}
-	return best;
 }
 
-void updateCentroids(const std::vector<double> &allData, const std::vector<int> &clusters, size_t numRows, size_t dim, int numClusters, std::vector<double> &centroids) {
-	std::vector<double> sums(numClusters * dim, 0.0);
-	std::vector<size_t> counts(numClusters, 0);
- 
-	for (size_t p = 0; p < numRows; p++)
+__global__ void finishStepKernel(int *active, int *changed, size_t *steps, int repetitions)
+{
+	int id = blockIdx.x * blockDim.x + threadIdx.x;
+
+	for (int r = id; r < repetitions; r += gridDim.x * blockDim.x)
 	{
-		int c = clusters[p];
-		counts[c]++;
-		for (size_t d = 0; d < dim; d++)
-			sums[c * dim + d] += allData[p * dim + d];
+		if (!active[r])
+			continue; // again, already converged, no need to check
+		steps[r]++;
+		if (!changed[r])
+			active[r] = 0;
+		changed[r] = 0;
 	}
- 
-	for (int c = 0; c < numClusters; c++)
+}
+
+__global__ void updateCentroidsKernel(const double *data, const int *clusters, const int *active, double *centroids,
+                                      int repetitions, size_t numRows, int numClusters, size_t dim)
+{
+	size_t total = (size_t)repetitions * numClusters * dim;
+	int id = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+
+	for (size_t i = id; i < total; i += (size_t)gridDim.x * blockDim.x)
 	{
-		if (counts[c] == 0)
+		size_t repIndex = i / ((size_t)numClusters * dim);
+		size_t rem = i % ((size_t)numClusters * dim);
+		int targetCluster = (int)(rem / dim);
+		size_t d = rem % dim;
+
+		if (!active[repIndex])
 			continue;
-		for (size_t d = 0; d < dim; d++)
-			centroids[c * dim + d] = sums[c * dim + d] / counts[c];
+
+		double sum = 0.0;
+		size_t count = 0;
+		const int *cluster = &clusters[repIndex * numRows];
+		for (size_t p = 0; p < numRows; p++)
+		{
+			if (cluster[p] == targetCluster)
+			{
+				sum += data[p * dim + d];
+				count++;
+			}
+		}
+
+		if (count > 0)
+			centroids[i] = sum / count;
+	}
+}
+
+__global__ void sumDistancesKernel(const double *pointDist, double *distSums, int repetitions, size_t numRows)
+{
+	int id = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+
+	for (size_t i = id; i < repetitions; i += (size_t)gridDim.x * blockDim.x)
+	{
+		double sum = 0;
+		for (size_t p = 0; p < numRows; p++)
+			sum += pointDist[r * numRows + p];
+		distSums[r] = sum;
 	}
 }
 
@@ -209,8 +279,6 @@ int kmeans(Rng &rng, const std::string &inputFile, const std::string &outputFile
            int numClusters, int repetitions, int numBlocks, int numThreads,
            const std::string &centroidDebugFileName, const std::string &clusterDebugFileName)
 {
-	// If debug filenames are specified, this opens them. The is_open method
-	// can be used to check if they are actually open and should be written to.
 	FileCSVWriter centroidDebugFile = openDebugFile(centroidDebugFileName);
 	FileCSVWriter clustersDebugFile = openDebugFile(clusterDebugFileName);
 
@@ -228,93 +296,145 @@ int kmeans(Rng &rng, const std::string &inputFile, const std::string &outputFile
 
 	readData(input, allData, numRows, numCols);
 
-	// This is a basic timer from std::chrono ; feel free to use the appropriate timer for
-	// each of the technologies, e.g. OpenMP has omp_get_wtime()
+	if (numBlocks < 1)
+		numBlocks = 1;
+	if (numThreads < 1)
+		numThreads = 1;
+
 	Timer timer;
 
-	double bestDistSquaredSum = std::numeric_limits<double>::max(); // can only get better
-	std::vector<int> bestClusters(numClusters);
-	std::vector<size_t> stepsPerRepetition(repetitions); // to save the number of steps each rep needed
+	double bestDistSquaredSum = std::numeric_limits<double>::max();
+	std::vector<int> bestClusters(numRows);
+	std::vector<size_t> stepsPerRepetition(repetitions);
 
-    // Do the k-means routine a number of times, each time starting from
-    // different random centroids (use Rng::pickRandomIndices), and keep 
-    // the best result of these repetitions.
 	std::vector<size_t> picked(numClusters);
 	std::vector<double> centroids(numClusters * numCols);
 	std::vector<int> clusters(numRows);
+	std::vector<int> initialClusters((size_t)repetitions * numRows, -1);
 
+	std::vector<size_t> allPicked((size_t)repetitions * numClusters);
 	for (int r = 0 ; r < repetitions ; r++)
 	{
-		size_t numSteps = 0;
-        
 		rng.pickRandomIndices(numRows, picked);
- 
 		for (int c = 0; c < numClusters; c++)
-			for (size_t d = 0; d < numCols; d++)
-				centroids[c * numCols + d] = allData[picked[c] * numCols + d];
-		clusters.assign(numRows, -1);
-		
-		if (centroidDebugFile.is_open())
-			centroidDebugFile.write(centroids, numCols);
-
-		double distSquaredSum = 0;
-
-		bool changed = true;
-		while (changed) {
-			changed = false;
-			distSquaredSum = 0;
- 
-			for (size_t p = 0; p < numRows; p++)
-			{
-				double dist;
-				int newCluster = getClosestCluster(&allData[p * numCols], centroids, numClusters, numCols, dist);
-				distSquaredSum += dist;
- 
-				if (newCluster != clusters[p])
-				{
-					clusters[p] = newCluster;
-					changed = true;
-				}
-			}
-			numSteps++;
-
-			if (clustersDebugFile.is_open())
-					clustersDebugFile.write(clusters);
- 
-			if (changed) {
-				updateCentroids(allData, clusters, numRows, numCols, numClusters, centroids);
-
-				if (centroidDebugFile.is_open())
-					centroidDebugFile.write(centroids, numCols);
-			}
-		}
- 
-		if (distSquaredSum < bestDistSquaredSum) {
-			bestDistSquaredSum = distSquaredSum;
-			bestClusters = clusters;
-		}
-
-		stepsPerRepetition[r] = numSteps;
-
-		// Make sure debug logging is only done on first iteration ; subsequent checks
-		// with is_open will indicate that no logging needs to be done anymore.
-		centroidDebugFile.close();
-		clustersDebugFile.close();
+			allPicked[(size_t)r * numClusters + c] = picked[c];
 	}
+
+	double *d_data, *d_centroids, *d_pointDist, *d_distSums;
+	size_t *d_picked, *d_steps;
+	int *d_clusters, *d_active, *d_changed;
+
+	CUDA_CHECK(cudaMalloc(&d_data, allData.size() * sizeof(double)));
+	CUDA_CHECK(cudaMalloc(&d_picked, allPicked.size() * sizeof(size_t)));
+	CUDA_CHECK(cudaMalloc(&d_centroids, (size_t)repetitions * numClusters * numCols * sizeof(double)));
+	CUDA_CHECK(cudaMalloc(&d_clusters, (size_t)repetitions * numRows * sizeof(int)));
+	CUDA_CHECK(cudaMalloc(&d_pointDist, (size_t)repetitions * numRows * sizeof(double)));
+	CUDA_CHECK(cudaMalloc(&d_distSums, repetitions * sizeof(double)));
+	CUDA_CHECK(cudaMalloc(&d_steps, repetitions * sizeof(size_t)));
+	CUDA_CHECK(cudaMalloc(&d_active, repetitions * sizeof(int)));
+	CUDA_CHECK(cudaMalloc(&d_changed, repetitions * sizeof(int)));
+
+	CUDA_CHECK(cudaMemcpy(d_data, allData.data(), allData.size() * sizeof(double), cudaMemcpyHostToDevice));
+	CUDA_CHECK(cudaMemcpy(d_picked, allPicked.data(), allPicked.size() * sizeof(size_t), cudaMemcpyHostToDevice));
+
+	std::vector<int> hostActive(repetitions, 1);
+	CUDA_CHECK(cudaMemcpy(d_active, hostActive.data(), repetitions * sizeof(int), cudaMemcpyHostToDevice));
+	CUDA_CHECK(cudaMemset(d_changed, 0, repetitions * sizeof(int)));
+	CUDA_CHECK(cudaMemset(d_steps, 0, repetitions * sizeof(size_t)));
+	CUDA_CHECK(cudaMemset(d_clusters, initialClusters.data(), intialClusters.size() * sizeof(int)));
+
+	initCentroidsKernel<<<numBlocks, numThreads>>>(d_data, d_picked, d_centroids, repetitions, numClusters, numCols);
+	CUDA_CHECK(cudaGetLastError());
+
+	if (centroidDebugFile.is_open())
+	{
+		CUDA_CHECK(cudaMemcpy(centroids.data(), d_centroids, numClusters * numCols * sizeof(double), cudaMemcpyDeviceToHost));
+		centroidDebugFile.write(centroids, numCols);
+	}
+
+	bool anyActive = true;
+	bool firstRep = true;
+	while (anyActive)
+	{
+		getClosestClusterKernel<<<numBlocks, numThreads>>>(d_data, d_centroids, d_clusters, d_pointDist, d_active, d_changed, repetitions, numRows, numClusters, numCols);
+		
+		finishStepKernel<<<numBlocks, numThreads>>>(d_active, d_changed, d_steps, repetitions);
+		
+		CUDA_CHECK(cudaGetLastError());
+
+		CUDA_CHECK(cudaMemcpy(hostActive.data(), d_active, repetitions * sizeof(int), cudaMemcpyDeviceToHost));
+
+		if (clustersDebugFile.is_open() && firstRep)
+		{
+			CUDA_CHECK(cudaMemcpy(clusters.data(), d_clusters, numRows * sizeof(int), cudaMemcpyDeviceToHost));
+			clustersDebugFile.write(clusters);
+		}
+
+		anyActive = false;
+		for (int r = 0; r < repetitions; r++)
+			if (hostActive[r])
+			{
+				anyActive = true;
+				break;
+			}
+
+		if (!anyActive)
+			break;
+
+		updateCentroidsKernel<<<numBlocks, numThreads>>>(d_data, d_clusters, d_active, d_centroids, repetitions, numRows, numClusters, numCols);
+		
+		CUDA_CHECK(cudaGetLastError());
+
+		if (centroidDebugFile.is_open() && hostActive[0])
+		{
+			CUDA_CHECK(cudaMemcpy(centroids.data(), d_centroids, numClusters * numCols * sizeof(double), cudaMemcpyDeviceToHost));
+			centroidDebugFile.write(centroids, numCols);
+		}
+
+		firstRep = hostActive[0] != 0;
+	}
+
+	centroidDebugFile.close();
+	clustersDebugFile.close();
+
+	sumDistancesKernel<<<numBlocks, numThreads>>>(d_pointDist, d_distSums, repetitions, numRows);
+	
+	CUDA_CHECK(cudaGetLastError());
+
+	std::vector<double> distSquaredSums(repetitions);
+	std::vector<int> allClusters((size_t)repetitions * numRows);
+	CUDA_CHECK(cudaMemcpy(distSquaredSums.data(), d_distSums, repetitions * sizeof(double), cudaMemcpyDeviceToHost));
+	CUDA_CHECK(cudaMemcpy(stepsPerRepetition.data(), d_steps, repetitions * sizeof(size_t), cudaMemcpyDeviceToHost));
+	CUDA_CHECK(cudaMemcpy(allClusters.data(), d_clusters, allClusters.size() * sizeof(int), cudaMemcpyDeviceToHost));
+
+	for (int r = 0; r < repetitions; r++)
+	{
+		if (distSquaredSums[r] < bestDistSquaredSum)
+		{
+			bestDistSquaredSum = distSquaredSums[r];
+			bestClusters.assign(allClusters.begin() + (size_t)r * numRows, allClusters.begin() + (size_t)(r + 1) * numRows);
+		}
+	}
+
+	CUDA_CHECK(cudaFree(d_data));
+	CUDA_CHECK(cudaFree(d_picked));
+	CUDA_CHECK(cudaFree(d_centroids));
+	CUDA_CHECK(cudaFree(d_clusters));
+	CUDA_CHECK(cudaFree(d_pointDist));
+	CUDA_CHECK(cudaFree(d_distSums));
+	CUDA_CHECK(cudaFree(d_steps));
+	CUDA_CHECK(cudaFree(d_active));
+	CUDA_CHECK(cudaFree(d_changed));
 
 	timer.stop();
 
-	// Some example output, of course you can log your timing data anyway you like.
 	std::cerr << "# Type,blocks,threads,file,seed,clusters,repetitions,bestdistsquared,timeinseconds" << std::endl;
-	std::cout << "sequential," << numBlocks << "," << numThreads << "," << inputFile << "," 
+	std::cout << "cuda," << numBlocks << "," << numThreads << "," << inputFile << "," 
 			  << rng.getUsedSeed() << "," << numClusters << ","
 		      << repetitions << "," << bestDistSquaredSum << "," << timer.durationNanoSeconds()/1e9
 			  << std::endl;
 
-	// Write the number of steps per repetition, kind of a signature of the work involved
 	csvOutputFile.write(stepsPerRepetition, "# Steps: ");
-	// Write best clusters to csvOutputFile, something like
-	// csvOutputFile.write( best cluster indices )
 	csvOutputFile.write(bestClusters);
 	return 0;
 }
