@@ -265,7 +265,7 @@ __global__ void sumDistancesKernel(const double *pointDist, double *distSums, in
 {
 	int id = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
 
-	for (size_t i = id; i < repetitions; i += (size_t)gridDim.x * blockDim.x)
+	for (size_t r = id; r < repetitions; r += (size_t)gridDim.x * blockDim.x)
 	{
 		double sum = 0;
 		for (size_t p = 0; p < numRows; p++)
