@@ -339,9 +339,9 @@ int kmeans(Rng &rng, const std::string &inputFile, const std::string &outputFile
 
 	std::vector<int> hostActive(repetitions, 1);
 	CUDA_CHECK(cudaMemcpy(d_active, hostActive.data(), repetitions * sizeof(int), cudaMemcpyHostToDevice));
+	CUDA_CHECK(cudaMemcpy(d_clusters, initialClusters.data(), initialClusters.size() * sizeof(int), cudaMemcpyHostToDevice));
 	CUDA_CHECK(cudaMemset(d_changed, 0, repetitions * sizeof(int)));
 	CUDA_CHECK(cudaMemset(d_steps, 0, repetitions * sizeof(size_t)));
-	CUDA_CHECK(cudaMemset(d_clusters, initialClusters.data(), initialClusters.size() * sizeof(int)));
 
 	initCentroidsKernel<<<numBlocks, numThreads>>>(d_data, d_picked, d_centroids, repetitions, numClusters, numCols);
 	CUDA_CHECK(cudaGetLastError());
