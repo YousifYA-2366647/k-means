@@ -16,7 +16,7 @@ module load CUDA/12.9.1
 hostname
 
 REF=/data/leuven/303/vsc30380/kmeans_serial_reference
-IN=../datasets/100000x5.csv
+IN=../datasets/3M_3000000x6.csv
 SEED=2364763
 BLOCKS=256
 THREADS=256
