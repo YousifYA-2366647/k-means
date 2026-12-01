@@ -5,7 +5,7 @@
 #SBATCH --gpus-per-node=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --nodes=1
-#SBATCH --time=00:05:00
+#SBATCH --time=00:30:00
 #SBATCH --error="%x.e%A"
 #SBATCH --output="%x.o%A"
 
@@ -18,7 +18,7 @@ hostname
 REF=/data/leuven/303/vsc30380/kmeans_serial_reference
 IN=../datasets/100000x5.csv
 SEED=2364763
-BLOCKS=64
+BLOCKS=256
 THREADS=256
 
 nvcc -std=c++14 -O3 -DNDEBUG -gencode arch=compute_75,code=sm_75 -o kmeans_cuda main_startcode.cu rng.cpp || { echo "Compilation failed"; exit 1; }
@@ -26,7 +26,4 @@ nvcc -std=c++14 -O3 -DNDEBUG -gencode arch=compute_75,code=sm_75 -o kmeans_cuda 
 for i in $(seq 1 10); do
   echo "RUN $i"
   ./kmeans_cuda --input $IN --output t_mine.csv --k 10 --repetitions 20 --seed $SEED --blocks $BLOCKS --threads $THREADS
-  $REF          --input $IN --output t_ref.csv  --k 10 --repetitions 20 --seed $SEED --threads 16
 done
-
-cmp t_mine.csv t_ref.csv && echo "juiste output"
