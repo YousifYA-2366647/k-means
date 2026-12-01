@@ -203,12 +203,10 @@ int kmeans(Rng &rng, const std::string &inputFile, const std::string &outputFile
 
 	Timer timer;
 
-	double bestDistSquaredSum = std::numeric_limits<double>::max(); // can only get better
+	double bestDistSquaredSum = std::numeric_limits<double>::max();
 	std::vector<int> bestClusters(numRows);
-	std::vector<size_t> stepsPerRepetition(repetitions); // to save the number of steps each rep needed
+	std::vector<size_t> stepsPerRepetition(repetitions);
 
-	// Pick the random centroids of all repetitions up front, in the same order
-	// as a sequential run would do, so results are reproducible.
 	std::vector<size_t> picked(numClusters);
 	std::vector<double> centroids((size_t)repetitions * numClusters * numCols);
 
