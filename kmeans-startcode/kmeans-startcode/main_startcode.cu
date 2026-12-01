@@ -9,6 +9,8 @@
 #include "rng.h"
 #include "timer.h"
 
+const int reduceThreads = 256;
+
 void usage()
 {
 	std::cerr << R"XYZ(
@@ -40,11 +42,12 @@ Arguments:
 
  --blocks:
 
-   The number of blocks that is used for the kernels.
+   The number of blocks that is used for the kernels. By default it is derived
+   from the problem size.
 
  --threads:
 
-   The number of threads per block.
+   The number of threads per block (default 256).
 
  --seed:
 
@@ -92,16 +95,19 @@ void readData(std::ifstream &input, std::vector<double> &allData, size_t &numRow
 	numCols = (size_t)numColsExpected;
 }
 
-__device__ double squaredDistanceKernel(const double *a, const double *b, size_t dim) {
+// allData is stored transposed on the device (dimension-major), so that
+// neighbouring threads read neighbouring points from contiguous memory.
+__device__ __forceinline__ double squaredDistanceKernel(const double* __restrict__ allData, size_t p, const double* __restrict__ centroid,
+                                                        size_t numRows, size_t dim) {
 	double sum = 0;
 	for (size_t d = 0; d < dim; d++) {
-		double diff = a[d] - b[d];
+		double diff = allData[d * numRows + p] - centroid[d];
 		sum += diff * diff;
 	}
 	return sum;
 }
 
-__global__ void clusterAssignmentKernel(const double* allData, const double* centroids, int* clusters, double* distances,
+__global__ void clusterAssignmentKernel(const double* __restrict__ allData, const double* __restrict__ centroids, int* clusters, double* distances,
                                         int* changed, const int* active,
                                         size_t numRows, size_t numCols, int numClusters, int repetitions) {
 	size_t stride = (size_t)gridDim.x * blockDim.x;
@@ -113,14 +119,13 @@ __global__ void clusterAssignmentKernel(const double* allData, const double* cen
 
 		if (!active[r]) continue;
 
-		const double* point = &allData[p * numCols];
 		const double* repCentroids = &centroids[r * numClusters * numCols];
 
 		int bestCluster = 0;
-		double bestDist = squaredDistanceKernel(point, repCentroids, numCols);
+		double bestDist = squaredDistanceKernel(allData, p, repCentroids, numRows, numCols);
 
 		for (int c = 1; c < numClusters; c++) {
-			double dist = squaredDistanceKernel(point, &repCentroids[c * numCols], numCols);
+			double dist = squaredDistanceKernel(allData, p, &repCentroids[c * numCols], numRows, numCols);
 
 			if (dist < bestDist) {
 				bestDist = dist;
@@ -136,51 +141,75 @@ __global__ void clusterAssignmentKernel(const double* allData, const double* cen
 	}
 }
 
+// One block per repetition, the distances are summed with a parallel reduction.
 __global__ void finishStepKernel(const double* distances, const int* changed, int* active, double* distSquaredSum,
-                                 int* steps, size_t numRows, int repetitions) {
-	size_t stride = (size_t)gridDim.x * blockDim.x;
+                                 int* steps, int* anyActive, size_t numRows) {
+	__shared__ double partial[reduceThreads];
 
-	for (size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x; r < (size_t)repetitions; r += stride) {
-		if (!active[r]) continue;
+	size_t r = blockIdx.x;
 
-		double sum = 0;
-		for (size_t p = 0; p < numRows; p++)
-			sum += distances[r * numRows + p];
+	if (!active[r]) return;
 
-		distSquaredSum[r] = sum;
+	double sum = 0;
+	for (size_t p = threadIdx.x; p < numRows; p += blockDim.x)
+		sum += distances[r * numRows + p];
+
+	partial[threadIdx.x] = sum;
+	__syncthreads();
+
+	for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+		if (threadIdx.x < s)
+			partial[threadIdx.x] += partial[threadIdx.x + s];
+		__syncthreads();
+	}
+
+	if (threadIdx.x == 0) {
+		distSquaredSum[r] = partial[0];
 		steps[r]++;
 
 		if (!changed[r])
 			active[r] = 0;
+		else
+			*anyActive = 1;
 	}
 }
 
-__global__ void updateCentroidsKernel(const double* allData, const int* clusters, const int* active, double* centroids,
-                                      size_t numRows, size_t numCols, int numClusters, int repetitions) {
+__global__ void accumulateKernel(const double* __restrict__ allData, const int* clusters, const int* active,
+                                 double* sums, int* counts,
+                                 size_t numRows, size_t numCols, int numClusters, int repetitions) {
+	size_t stride = (size_t)gridDim.x * blockDim.x;
+	size_t total = (size_t)repetitions * numRows;
+
+	for (size_t id = (size_t)blockIdx.x * blockDim.x + threadIdx.x; id < total; id += stride) {
+		size_t r = id / numRows;
+		size_t p = id % numRows;
+
+		if (!active[r]) continue;
+
+		size_t slot = r * numClusters + clusters[id];
+
+		atomicAdd(&counts[slot], 1);
+		for (size_t d = 0; d < numCols; d++)
+			atomicAdd(&sums[slot * numCols + d], allData[d * numRows + p]);
+	}
+}
+
+__global__ void updateCentroidsKernel(const double* sums, const int* counts, const int* active, double* centroids,
+                                      size_t numCols, int numClusters, int repetitions) {
 	size_t stride = (size_t)gridDim.x * blockDim.x;
 	size_t perRep = (size_t)numClusters * numCols;
 	size_t total = (size_t)repetitions * perRep;
 
 	for (size_t id = (size_t)blockIdx.x * blockDim.x + threadIdx.x; id < total; id += stride) {
 		size_t r = id / perRep;
-		size_t rem = id % perRep;
-		int c = (int)(rem / numCols);
-		size_t d = rem % numCols;
+		size_t slot = id / numCols;
 
 		if (!active[r]) continue;
 
-		double sum = 0;
-		size_t count = 0;
-
-		for (size_t p = 0; p < numRows; p++) {
-			if (clusters[r * numRows + p] == c) {
-				sum += allData[p * numCols + d];
-				count++;
-			}
-		}
+		int count = counts[slot];
 
 		if (count > 0)
-			centroids[id] = sum / count;
+			centroids[id] = sums[id] / count;
 	}
 }
 
@@ -201,6 +230,14 @@ int kmeans(Rng &rng, const std::string &inputFile, const std::string &outputFile
 
 	readData(input, allData, numRows, numCols);
 
+	if (numBlocks < 1)
+	{
+		size_t needed = ((size_t)repetitions * numRows + numThreads - 1) / numThreads;
+		numBlocks = (int)std::min(needed, (size_t)1024);
+	}
+
+	cudaFree(0);
+
 	Timer timer;
 
 	double bestDistSquaredSum = std::numeric_limits<double>::max();
@@ -219,6 +256,11 @@ int kmeans(Rng &rng, const std::string &inputFile, const std::string &outputFile
 				centroids[((size_t)r * numClusters + c) * numCols + d] = allData[picked[c] * numCols + d];
 	}
 
+	std::vector<double> allDataTransposed(allData.size());
+	for (size_t p = 0; p < numRows; p++)
+		for (size_t d = 0; d < numCols; d++)
+			allDataTransposed[d * numRows + p] = allData[p * numCols + d];
+
 	std::vector<int> clusters((size_t)repetitions * numRows, -1);
 	std::vector<int> active(repetitions, 1);
 	std::vector<int> steps(repetitions, 0);
@@ -226,25 +268,31 @@ int kmeans(Rng &rng, const std::string &inputFile, const std::string &outputFile
 
 	double* allDataPointer;
 	double* centroidsPointer;
+	double* sumsPointer;
 	double* distancesPointer;
 	double* distSquaredSumPointer;
 
 	int* clustersPointer;
+	int* countsPointer;
 	int* changedPointer;
 	int* activePointer;
 	int* stepsPointer;
+	int* anyActivePointer;
 
 	cudaMalloc(&allDataPointer, numRows * numCols * sizeof(double));
-	cudaMalloc(&centroidsPointer, (size_t)repetitions * numClusters * numCols * sizeof(double));
+	cudaMalloc(&centroidsPointer, centroids.size() * sizeof(double));
+	cudaMalloc(&sumsPointer, centroids.size() * sizeof(double));
 	cudaMalloc(&distancesPointer, (size_t)repetitions * numRows * sizeof(double));
 	cudaMalloc(&distSquaredSumPointer, repetitions * sizeof(double));
 
 	cudaMalloc(&clustersPointer, (size_t)repetitions * numRows * sizeof(int));
+	cudaMalloc(&countsPointer, (size_t)repetitions * numClusters * sizeof(int));
 	cudaMalloc(&changedPointer, repetitions * sizeof(int));
 	cudaMalloc(&activePointer, repetitions * sizeof(int));
 	cudaMalloc(&stepsPointer, repetitions * sizeof(int));
+	cudaMalloc(&anyActivePointer, sizeof(int));
 
-	cudaMemcpy(allDataPointer, allData.data(), numRows * numCols * sizeof(double), cudaMemcpyHostToDevice);
+	cudaMemcpy(allDataPointer, allDataTransposed.data(), numRows * numCols * sizeof(double), cudaMemcpyHostToDevice);
 	cudaMemcpy(centroidsPointer, centroids.data(), centroids.size() * sizeof(double), cudaMemcpyHostToDevice);
 	cudaMemcpy(clustersPointer, clusters.data(), clusters.size() * sizeof(int), cudaMemcpyHostToDevice);
 	cudaMemcpy(activePointer, active.data(), repetitions * sizeof(int), cudaMemcpyHostToDevice);
@@ -253,51 +301,60 @@ int kmeans(Rng &rng, const std::string &inputFile, const std::string &outputFile
 
 	// All repetitions advance together, one k-means step at a time, until
 	// every repetition has converged.
-	bool anyActive = true;
+	int anyActive = 1;
 	while (anyActive)
 	{
 		cudaMemset(changedPointer, 0, repetitions * sizeof(int));
+		cudaMemset(anyActivePointer, 0, sizeof(int));
+		cudaMemset(sumsPointer, 0, centroids.size() * sizeof(double));
+		cudaMemset(countsPointer, 0, (size_t)repetitions * numClusters * sizeof(int));
 
 		clusterAssignmentKernel<<<numBlocks, numThreads>>>(
-			allDataPointer, 
-			centroidsPointer, 
-			clustersPointer, 
+			allDataPointer,
+			centroidsPointer,
+			clustersPointer,
 			distancesPointer,
-		    changedPointer, 
-			activePointer, 
-			numRows, 
-			numCols, 
-			numClusters, 
+			changedPointer,
+			activePointer,
+			numRows,
+			numCols,
+			numClusters,
 			repetitions
 		);
 
-		finishStepKernel<<<numBlocks, numThreads>>>(
-			distancesPointer, 
-			changedPointer, 
-			activePointer, 
+		finishStepKernel<<<repetitions, reduceThreads>>>(
+			distancesPointer,
+			changedPointer,
+			activePointer,
 			distSquaredSumPointer,
-			stepsPointer, 
-			numRows, 
+			stepsPointer,
+			anyActivePointer,
+			numRows
+		);
+
+		accumulateKernel<<<numBlocks, numThreads>>>(
+			allDataPointer,
+			clustersPointer,
+			activePointer,
+			sumsPointer,
+			countsPointer,
+			numRows,
+			numCols,
+			numClusters,
 			repetitions
 		);
 
 		updateCentroidsKernel<<<numBlocks, numThreads>>>(
-			allDataPointer, 
-			clustersPointer, 
-			activePointer, 
+			sumsPointer,
+			countsPointer,
+			activePointer,
 			centroidsPointer,
-		    numRows, 
-			numCols, 
-			numClusters, 
+			numCols,
+			numClusters,
 			repetitions
 		);
 
-		cudaMemcpy(active.data(), activePointer, repetitions * sizeof(int), cudaMemcpyDeviceToHost);
-
-		anyActive = false;
-		for (int r = 0; r < repetitions; r++)
-			if (active[r])
-				anyActive = true;
+		cudaMemcpy(&anyActive, anyActivePointer, sizeof(int), cudaMemcpyDeviceToHost);
 	}
 
 	cudaMemcpy(clusters.data(), clustersPointer, clusters.size() * sizeof(int), cudaMemcpyDeviceToHost);
@@ -306,12 +363,15 @@ int kmeans(Rng &rng, const std::string &inputFile, const std::string &outputFile
 
 	cudaFree(allDataPointer);
 	cudaFree(centroidsPointer);
+	cudaFree(sumsPointer);
 	cudaFree(distancesPointer);
 	cudaFree(distSquaredSumPointer);
 	cudaFree(clustersPointer);
+	cudaFree(countsPointer);
 	cudaFree(changedPointer);
 	cudaFree(activePointer);
 	cudaFree(stepsPointer);
+	cudaFree(anyActivePointer);
 
 	// Keep the best of the repetitions
 	for (int r = 0; r < repetitions; r++)
@@ -349,7 +409,7 @@ int mainCxx(const std::vector<std::string> &args)
 	unsigned long seed = 0;
 
 	int numClusters = -1, repetitions = -1;
-	int numBlocks = 1, numThreads = 1;
+	int numBlocks = 0, numThreads = 256;
 	for (int i = 0 ; i < args.size() ; i += 2)
 	{
 		if (args[i] == "--input")
@@ -373,7 +433,7 @@ int mainCxx(const std::vector<std::string> &args)
 		}
 	}
 
-	if (inputFileName.length() == 0 || outputFileName.length() == 0 || numClusters < 1 || repetitions < 1 || seed == 0)
+	if (inputFileName.length() == 0 || outputFileName.length() == 0 || numClusters < 1 || repetitions < 1 || seed == 0 || numThreads < 1)
 		usage();
 
 	Rng rng(seed);
