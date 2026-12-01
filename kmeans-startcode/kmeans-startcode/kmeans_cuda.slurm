@@ -23,7 +23,8 @@ THREADS=256
 
 nvcc -std=c++14 -O3 -DNDEBUG -gencode arch=compute_75,code=sm_75 -o kmeans_cuda main_startcode.cu rng.cpp || { echo "Compilation failed"; exit 1; }
 
-for i in $(seq 1 10); do
-  echo "RUN $i"
-  ./kmeans_cuda --input $IN --output t_mine.csv --k 10 --repetitions 20 --seed $SEED --blocks $BLOCKS --threads $THREADS
+for t in 64 128 256 512 1024; do
+  for b in 40 80 160 320 640; do
+    ./kmeans --input data.csv --output out.csv --k 8 --repetitions 20 --seed 42 --blocks $b --threads $t
+  done
 done
