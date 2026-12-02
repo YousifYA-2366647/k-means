@@ -3,23 +3,32 @@
 """
 Plot CUDA execution time, speedup and relative efficiency.
 
-Reads files named cuda_<blocks>.txt.
+Reads files named:
+    cuda_<blocks>_1M_perf.txt
 
 Usage:
-    python plot_cuda_speedup.py [directory]
+    python plot_cuda_speedup.py [directory] [--output-dir DIR] [--affix SUFFIX]
 
-Default directory:
-    ./notebook/output files
+Examples:
+    python plot_cuda_speedup.py
+    python plot_cuda_speedup.py --affix 100k
+    python plot_cuda_speedup.py ./data --output-dir ./plots --affix 100k
 
-Output:
-    cuda_runtime.png
-    cuda_speedup.png
-    cuda_efficiency.png
+Default input directory:
+    ./notebook/output files/cuda
+
+Default output directory:
+    .
+
+Output files:
+    cuda_runtime_<affix>.png
+    cuda_speedup_<affix>.png
+    cuda_efficiency_<affix>.png
 """
 
 import re
 import sys
-import statistics
+import argparse
 from collections import defaultdict
 from pathlib import Path
 
@@ -29,10 +38,10 @@ import numpy as np
 
 # ----------------------------- settings --------------------------------------
 
-IMPL_NAME = "cuda"                 # First CSV field
-RUNTIME_COL = -1                   # Runtime is the last CSV column
-FILE_RE = re.compile(r"^cuda_(\d+)_1M\.txt$")
-DEFAULT_DIR = "./notebook/output files"
+IMPL_NAME = "cuda"
+RUNTIME_COL = -1
+FILE_RE = re.compile(r"^cuda_(\d+)_1M_p\.txt$")
+DEFAULT_DIR = "./notebook/output files/cuda"
 
 # ----------------------------------------------------------------------------
 
@@ -59,6 +68,9 @@ def load_data(directory):
     data = defaultdict(list)
 
     for path in sorted(Path(directory).iterdir()):
+        if not path.is_file():
+            continue
+
         match = FILE_RE.match(path.name)
 
         if not match:
@@ -77,10 +89,39 @@ def load_data(directory):
 
 
 def main():
-    directory = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_DIR
+    parser = argparse.ArgumentParser(
+        description="Plot CUDA execution time, speedup and relative efficiency."
+    )
 
-    if not Path(directory).is_dir():
+    parser.add_argument(
+        "directory",
+        nargs="?",
+        default=DEFAULT_DIR,
+        help="Directory containing CUDA benchmark files."
+    )
+
+    parser.add_argument(
+        "--output-dir",
+        default=".",
+        help="Directory where plots will be saved (default: current directory)."
+    )
+
+    parser.add_argument(
+        "--affix",
+        default="",
+        help="Suffix appended to output filenames (e.g. 100k)."
+    )
+
+    args = parser.parse_args()
+
+    directory = Path(args.directory)
+    output_dir = Path(args.output_dir)
+    affix = f"_{args.affix}" if args.affix else ""
+
+    if not directory.is_dir():
         sys.exit(f"Error: directory '{directory}' not found.")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     data = load_data(directory)
 
@@ -102,6 +143,9 @@ def main():
     baseline_time = mean[0]
     baseline_std = std[0]
 
+    if baseline_time <= 0 or np.any(mean <= 0):
+        sys.exit("Error: runtimes must be positive.")
+
     # Speedup: baseline runtime / runtime at each block count.
     speedup = baseline_time / mean
 
@@ -115,6 +159,10 @@ def main():
     relative_blocks = blocks / blocks[0]
     efficiency = speedup / relative_blocks
     efficiency_err = speedup_err / relative_blocks
+
+    # Ideal performance.
+    ideal_speedup = relative_blocks
+    ideal_efficiency = np.ones_like(blocks, dtype=float)
 
     # --------------------------- console summary ----------------------------
 
@@ -155,32 +203,57 @@ def main():
     ax.legend()
 
     fig.tight_layout()
-    fig.savefig("cuda_runtime.png", dpi=200)
+
+    runtime_file = output_dir / f"cuda_runtime{affix}.png"
+    fig.savefig(runtime_file, dpi=200)
     plt.close(fig)
 
     # --------------------------- speedup plot -------------------------------
 
     fig, ax = plt.subplots(figsize=(9, 6))
 
+    # Measured speedup (main focus)
     ax.errorbar(
         blocks, speedup, yerr=speedup_err,
-        fmt="o-", capsize=4,
-        label="Measured speedup"
+        fmt="o-",
+        markersize=9,
+        linewidth=2,
+        capsize=5,
+        elinewidth=1.5,
+        label="Measured speedup",
+        zorder=3
     )
 
-    ax.axhline(
-        1.0, linestyle="--", color="gray",
-        label="Baseline speedup"
+    # Ideal linear speedup (background reference)
+    ax.plot(
+        blocks, ideal_speedup,
+        linestyle="--",
+        color="gray",
+        linewidth=1.2,
+        alpha=0.5,
+        label="Ideal speedup",
+        zorder=1
     )
+
+    # Scale the y-axis exclusively around measured results
+    y_min = max(0, np.min(speedup - speedup_err) * 0.85)
+    y_max = np.max(speedup + speedup_err) * 1.15
+
+    if y_max <= y_min:
+        y_max = y_min + 1
+
+    ax.set_ylim(y_min, y_max)
 
     ax.set_xlabel("Number of blocks")
     ax.set_ylabel("Speedup (baseline time / current time)")
     ax.set_title(f"CUDA K-means speedup (baseline: {blocks[0]} blocks)")
-    ax.grid(True, alpha=0.3)
+    ax.grid(True, alpha=0.2)
     ax.legend()
 
     fig.tight_layout()
-    fig.savefig("cuda_speedup.png", dpi=200)
+
+    speedup_file = output_dir / f"cuda_speedup{affix}.png"
+    fig.savefig(speedup_file, dpi=200)
     plt.close(fig)
 
     # --------------------------- efficiency plot ---------------------------
@@ -190,12 +263,13 @@ def main():
     ax.errorbar(
         blocks, efficiency, yerr=efficiency_err,
         fmt="o-", capsize=4,
-        label="Relative efficiency"
+        label="Measured efficiency"
     )
 
-    ax.axhline(
-        1.0, linestyle="--", color="gray",
-        label="Baseline efficiency"
+    ax.plot(
+        blocks, ideal_efficiency,
+        linestyle="--", color="gray",
+        label="Ideal efficiency (100%)"
     )
 
     ax.set_xlabel("Number of blocks")
@@ -205,13 +279,17 @@ def main():
     ax.legend()
 
     fig.tight_layout()
-    fig.savefig("cuda_efficiency.png", dpi=200)
+
+    efficiency_file = output_dir / f"cuda_efficiency{affix}.png"
+    fig.savefig(efficiency_file, dpi=200)
     plt.close(fig)
 
+    # --------------------------- final summary -----------------------------
+
     print("\nSaved:")
-    print("  cuda_runtime.png")
-    print("  cuda_speedup.png")
-    print("  cuda_efficiency.png")
+    print(f"  {runtime_file}")
+    print(f"  {speedup_file}")
+    print(f"  {efficiency_file}")
 
     print(f"\nBaseline: {blocks[0]} blocks")
     print(f"Baseline runtime: {baseline_time:.6f} s")

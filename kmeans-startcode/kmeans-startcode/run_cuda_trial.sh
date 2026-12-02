@@ -5,7 +5,7 @@ set -euo pipefail
 
 IN="../datasets/3M_3000000x6.csv"
 SEED=2364763
-OUTPUT_DIR="./notebook/output files"
+OUTPUT_DIR="./notebook/output files/cuda"
 RUNS=3
 THREADS=256
 
