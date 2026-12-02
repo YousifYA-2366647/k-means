@@ -22,7 +22,7 @@ import numpy as np
 IMPL_NAME = "openmp"          # implementation to analyse (first CSV field)
 RUNTIME_COL = -1              # runtime is the last CSV column
 FILE_RE = re.compile(r"^omp_(\d+)\.slurm\.o\d+$")
-DEFAULT_DIR = "./output files"  # folder containing the SLURM output files
+DEFAULT_DIR = "./output files/omp"  # folder containing the SLURM output files
 # ------------------------------------------------------------------------------
 
 
