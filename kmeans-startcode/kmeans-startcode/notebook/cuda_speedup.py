@@ -40,7 +40,7 @@ import numpy as np
 
 IMPL_NAME = "cuda"
 RUNTIME_COL = -1
-FILE_RE = re.compile(r"^cuda_(\d+)_1M_h\.txt$")
+FILE_RE = re.compile(r"^cuda_(\d+)_1M_v\.txt$")
 DEFAULT_DIR = "./notebook/output files/cuda"
 
 # ----------------------------------------------------------------------------
