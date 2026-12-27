@@ -1,0 +1,18 @@
+------------------------------------------------------------------------------
+m11c05n4
+g++ (GCC) 15.2.0
+rm -f kmeans_mpi
+mpicxx -O3 -DNDEBUG -std=c++14  -o kmeans_mpi main_startcode_mpi.cpp rng.cpp
+correctheid test
+sequential_icc,1,1,../datasets/100000x5.csv,2364763,10,20,2.25117e+12,2.96988
+mpi,1,8,../datasets/100000x5.csv,2364763,10,20,2.25117e+12,0.425242
+------------------------------------------------------------------------------
+JOBSTAT:ELAPSED_SECONDS=10
+JOBSTAT:SLURM_CLUSTER_NAME=mindwell
+JOBSTAT:SLURM_NODELIST=m11c05n4
+JOBSTAT:SLURM_NTASKS=8
+JOBSTAT:SLURM_GPUS_PER_NODE=
+JOBSTAT:SLURM_JOB_CPUS_PER_NODE=8
+JOBSTAT:SLURM_JOB_NUM_NODES=1
+JOBSTAT:SLURM_JOB_PARTITION=batch_graniterapids
+JOBSTAT:ESTIMATED_CREDITS=3

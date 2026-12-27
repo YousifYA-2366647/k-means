@@ -1,0 +1,38 @@
+------------------------------------------------------------------------------
+m11c15n2
+g++ (GCC) 15.2.0
+SLURM_JOB_NODELIST=m11c15n2
+SLURM_NTASKS=192
+rm -f kmeans_mpi
+mpicxx -O3 -DNDEBUG -std=c++14  -o kmeans_mpi main_startcode_mpi.cpp rng.cpp
+sequential_icc,1,1,../datasets/100000x5.csv,2364763,10,20,2.25117e+12,2.97147
+1 node NP=1
+      1 m11c15n2
+1 node NP=2
+      2 m11c15n2
+1 node NP=4
+      4 m11c15n2
+1 node NP=8
+      8 m11c15n2
+1 node NP=16
+     16 m11c15n2
+1 node NP=32
+     32 m11c15n2
+1 node NP=64
+     64 m11c15n2
+1 node NP=128
+    128 m11c15n2
+1 node NP=164
+    164 m11c15n2
+1 node NP=192
+    192 m11c15n2
+------------------------------------------------------------------------------
+JOBSTAT:ELAPSED_SECONDS=393
+JOBSTAT:SLURM_CLUSTER_NAME=mindwell
+JOBSTAT:SLURM_NODELIST=m11c15n2
+JOBSTAT:SLURM_NTASKS=192
+JOBSTAT:SLURM_GPUS_PER_NODE=
+JOBSTAT:SLURM_JOB_CPUS_PER_NODE=192
+JOBSTAT:SLURM_JOB_NUM_NODES=1
+JOBSTAT:SLURM_JOB_PARTITION=batch_graniterapids
+JOBSTAT:ESTIMATED_CREDITS=3275

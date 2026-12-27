@@ -2,7 +2,7 @@
 #SBATCH --cluster=mindwell
 #SBATCH --account=llp_h_pds
 #SBATCH --nodes=4
-#SBATCH --ntasks-per-node=16
+#SBATCH --ntasks-per-node=192
 #SBATCH --time=01:00:00
 #SBATCH --error="%x.e%A"
 #SBATCH --output="%x.o%A"
@@ -28,10 +28,11 @@ RUNS=10
 
 $REF --input $IN --output t_ref_mpi.csv --k 10 --repetitions 20 --seed $SEED
 
-for NP in 1 2 4 8 16; do
+for NP in 1 2 4 8 16 32 64 128 164 192; do
     OUT_TIMING="$OUTPUT_DIR/mpi_1node_${NP}.csv"
     : > "$OUT_TIMING"
-    echo "=== Scenario 1 (1 node): NP=$NP ==="
+    echo " Scenario 1 (1 node): NP=$NP"
+    mpirun -n $NP hostname | sort | uniq -c
     for run in $(seq 1 $RUNS); do
         EXECUTABLE=./kmeans_mpi ./mpiwrapper.sh \
             --input $IN --output t_mine_mpi.csv --k 10 --repetitions 20 --seed $SEED --threads $NP \
@@ -44,10 +45,11 @@ done
 
 export OMPI_MCA_rmaps_base_mapping_policy=node
 
-for NP in 4 8 16 32 64; do
+for NP in 4 8 16 32 64 128 164 192; do
     OUT_TIMING="$OUTPUT_DIR/mpi_4nodes_${NP}.csv"
     : > "$OUT_TIMING"
     echo "4 nodes map by nodeNP=$NP"
+    mpirun -n $NP hostname | sort | uniq -c
     for run in $(seq 1 $RUNS); do
         EXECUTABLE=./kmeans_mpi ./mpiwrapper.sh \
             --input $IN --output t_mine_mpi.csv --k 10 --repetitions 20 --seed $SEED --threads $NP \

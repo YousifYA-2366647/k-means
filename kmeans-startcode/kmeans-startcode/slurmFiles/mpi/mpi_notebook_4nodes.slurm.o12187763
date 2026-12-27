@@ -1,0 +1,58 @@
+------------------------------------------------------------------------------
+m11c05n3
+g++ (GCC) 15.2.0
+SLURM_JOB_NODELIST=m11c05n3,m11c08n4,m11c15n[3-4]
+SLURM_NTASKS=192
+rm -f kmeans_mpi
+mpicxx -O3 -DNDEBUG -std=c++14  -o kmeans_mpi main_startcode_mpi.cpp rng.cpp
+sequential_icc,1,1,../datasets/100000x5.csv,2364763,10,20,2.25117e+12,2.99936
+4 nodes NP=4
+      1 m11c05n3
+      1 m11c08n4
+      1 m11c15n3
+      1 m11c15n4
+4 nodes NP=8
+      2 m11c05n3
+      2 m11c08n4
+      2 m11c15n3
+      2 m11c15n4
+4 nodes NP=16
+      4 m11c05n3
+      4 m11c08n4
+      4 m11c15n3
+      4 m11c15n4
+4 nodes NP=32
+      8 m11c05n3
+      8 m11c08n4
+      8 m11c15n3
+      8 m11c15n4
+4 nodes NP=64
+     16 m11c05n3
+     16 m11c08n4
+     16 m11c15n3
+     16 m11c15n4
+4 nodes NP=128
+     32 m11c05n3
+     32 m11c08n4
+     32 m11c15n3
+     32 m11c15n4
+4 nodes NP=164
+     41 m11c05n3
+     41 m11c08n4
+     41 m11c15n3
+     41 m11c15n4
+4 nodes NP=192
+     48 m11c05n3
+     48 m11c08n4
+     48 m11c15n3
+     48 m11c15n4
+------------------------------------------------------------------------------
+JOBSTAT:ELAPSED_SECONDS=210
+JOBSTAT:SLURM_CLUSTER_NAME=mindwell
+JOBSTAT:SLURM_NODELIST=m11c05n3,m11c08n4,m11c15n[3-4]
+JOBSTAT:SLURM_NTASKS=192
+JOBSTAT:SLURM_GPUS_PER_NODE=
+JOBSTAT:SLURM_JOB_CPUS_PER_NODE=48(x4)
+JOBSTAT:SLURM_JOB_NUM_NODES=4
+JOBSTAT:SLURM_JOB_PARTITION=batch_graniterapids
+JOBSTAT:ESTIMATED_CREDITS=437
